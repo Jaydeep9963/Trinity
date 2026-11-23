@@ -49,7 +49,10 @@ class GameActivity : AppCompatActivity() {
     private var currentLevelNum = 1
     private lateinit var gameEngine: GameEngine
     private var isMatchAnimating = false
+    private var isDefeatPending = false
     private var isDefeatDialogShowing = false
+    private var defeatRunnable: Runnable? = null
+    private val defeatHandler = Handler(Looper.getMainLooper())
 
     private val timerHandler = Handler(Looper.getMainLooper())
     private val timerRunnable = object : Runnable {
@@ -106,7 +109,9 @@ class GameActivity : AppCompatActivity() {
     private var lastShownCoins = -1
 
     private fun setupGame() {
+        cancelDefeatSequence()
         isDefeatDialogShowing = false
+        isDefeatPending = false
         isMatchAnimating = false
         val levelConfig = LevelGenerator.generateLevel(currentLevelNum)
         gameEngine = GameEngine(levelConfig)
@@ -187,6 +192,7 @@ class GameActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         timerHandler.removeCallbacks(timerRunnable)
+        cancelDefeatSequence()
     }
 
     private fun updateBoosterBadges() {
@@ -224,20 +230,34 @@ class GameActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelDefeatSequence() {
+        defeatRunnable?.let { defeatHandler.removeCallbacks(it) }
+        defeatRunnable = null
+        isDefeatPending = false
+    }
+
     private fun handleDefeatSequence(delayMs: Long = 350L) {
-        if (isDefeatDialogShowing || isFinishing || isDestroyed) return
-        isDefeatDialogShowing = true
-        soundManager.playFail()
-        soundManager.vibrate(80)
-        Handler(Looper.getMainLooper()).postDelayed({
+        if (isFinishing || isDestroyed) return
+        cancelDefeatSequence()
+        isDefeatPending = true
+
+        defeatRunnable = Runnable {
+            defeatRunnable = null
             if (!isFinishing && !isDestroyed) {
-                showDefeatDialog()
+                // The dock MUST genuinely be full (all 7 slots filled)
+                if (::gameEngine.isInitialized && gameEngine.dockTiles.size >= gameEngine.maxDockCapacity) {
+                    showDefeatDialog()
+                } else {
+                    isDefeatPending = false
+                    isDefeatDialogShowing = false
+                }
             }
-        }, delayMs)
+        }
+        defeatHandler.postDelayed(defeatRunnable!!, delayMs)
     }
 
     private fun handleTileTap(tile: Tile, force: Boolean = false) {
-        if (!force && (isMatchAnimating || isDefeatDialogShowing)) return
+        if (!force && (isMatchAnimating || isDefeatDialogShowing || isDefeatPending)) return
 
         soundManager.playClick()
         soundManager.vibrate(30)
@@ -271,9 +291,7 @@ class GameActivity : AppCompatActivity() {
                     binding.dockTrayView.setDockTiles(gameEngine.dockTiles, targetSlotIndex)
                     updateStatsUI()
 
-                    if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity) {
-                        handleDefeatSequence(350L)
-                    } else if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity - 1) {
+                    if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity - 1) {
                         soundManager.playAlert()
                     }
                 }
@@ -301,9 +319,7 @@ class GameActivity : AppCompatActivity() {
                     soundManager.vibrate(35)
                     updateStatsUI()
 
-                    if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity) {
-                        handleDefeatSequence(450L)
-                    } else if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity - 1) {
+                    if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity - 1) {
                         soundManager.playAlert()
                     }
                 }
@@ -363,6 +379,7 @@ class GameActivity : AppCompatActivity() {
             }
 
             is GameEngine.TapResult.GameOver -> {
+                isDefeatPending = true
                 binding.tileBoardView.invalidate()
                 binding.flyingTileOverlay.flyTile(tile, startRect, destRect) {
                     binding.dockTrayView.setDockTiles(gameEngine.dockTiles)
@@ -384,9 +401,6 @@ class GameActivity : AppCompatActivity() {
             GameEngine.TapResult.Ignored -> {
                 soundManager.playAlert()
                 soundManager.vibrate(25)
-                if (gameEngine.dockTiles.size >= gameEngine.maxDockCapacity) {
-                    handleDefeatSequence(100L)
-                }
             }
         }
     }
@@ -798,6 +812,17 @@ class GameActivity : AppCompatActivity() {
     }
 
     private fun showDefeatDialog() {
+        if (isDefeatDialogShowing || isFinishing || isDestroyed) return
+        if (!::gameEngine.isInitialized || gameEngine.dockTiles.size < gameEngine.maxDockCapacity) {
+            isDefeatPending = false
+            return
+        }
+
+        isDefeatDialogShowing = true
+        isDefeatPending = false
+        soundManager.playFail()
+        soundManager.vibrate(80)
+
         val dialogBinding = DialogDefeatBinding.inflate(LayoutInflater.from(this))
         val dialog = AlertDialog.Builder(this)
             .setView(dialogBinding.root)
@@ -811,6 +836,7 @@ class GameActivity : AppCompatActivity() {
 
         dialog.setOnDismissListener {
             isDefeatDialogShowing = false
+            isDefeatPending = false
         }
 
         // Wobble icon
@@ -826,14 +852,16 @@ class GameActivity : AppCompatActivity() {
         dialogBinding.btnDefeatRevive.setOnClickListener {
             if (prefs.coins >= 100) {
                 prefs.coins -= 100
+                cancelDefeatSequence()
                 isDefeatDialogShowing = false
+                isDefeatPending = false
                 dialog.dismiss()
                 soundManager.playUndo()
-                repeat(3) { gameEngine.undo() }
+                val clearedCount = gameEngine.revive(3)
                 binding.tileBoardView.invalidate()
                 binding.dockTrayView.setDockTiles(gameEngine.dockTiles)
                 updateStatsUI()
-                Toast.makeText(this, "Revived! 3 tiles cleared from dock", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Revived! $clearedCount tiles returned to board", Toast.LENGTH_SHORT).show()
             } else {
                 soundManager.playAlert()
                 Toast.makeText(this, getString(R.string.not_enough_coins), Toast.LENGTH_SHORT).show()
@@ -841,12 +869,18 @@ class GameActivity : AppCompatActivity() {
         }
 
         dialogBinding.btnDefeatRetry.setOnClickListener {
+            cancelDefeatSequence()
+            isDefeatDialogShowing = false
+            isDefeatPending = false
             dialog.dismiss()
             soundManager.playButton()
             setupGame()
         }
 
         dialogBinding.btnDefeatHome.setOnClickListener {
+            cancelDefeatSequence()
+            isDefeatDialogShowing = false
+            isDefeatPending = false
             dialog.dismiss()
             soundManager.playButton()
             finish()

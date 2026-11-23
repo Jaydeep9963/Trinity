@@ -165,6 +165,24 @@ class GameEngine(val levelConfig: LevelConfig) {
 
     fun removeMatchedTrio(trio: List<Tile>) {
         dockTiles.removeAll(trio)
+        val trioIds = trio.map { it.id }.toSet()
+        moveHistory.removeAll { trioIds.contains(it.tile.id) }
+    }
+
+    /**
+     * Safely clears up to [count] tiles from dock back to the board when player revives.
+     * Guaranteed to directly free slots in [dockTiles], clean [moveHistory], and update blockages.
+     */
+    fun revive(count: Int = 3): Int {
+        var removed = 0
+        while (removed < count && dockTiles.isNotEmpty()) {
+            val tile = dockTiles.removeAt(dockTiles.size - 1)
+            tile.isCollected = false
+            moveHistory.removeAll { it.tile.id == tile.id }
+            removed++
+        }
+        LevelGenerator.updateBlockages(allTiles)
+        return removed
     }
 
     fun getVictoryData(): TapResult.Victory {
